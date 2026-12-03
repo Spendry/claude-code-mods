@@ -21,6 +21,7 @@ const STALE_MS = 12 * 60 * 60_000
 
 let me: Board | null = null
 let others = 0
+let saveFailed = false
 
 function keyOf(id: string) {
   return `board:${id}`
@@ -55,13 +56,19 @@ function current(b: Board): string {
 
 function clip(text: string, n: number): string {
   const one = text.replace(/\s+/g, ' ').trim()
+  if (n < 2) return one ? '…' : ''
   return one.length > n ? `${one.slice(0, n - 1)}…` : one
 }
 
 async function save($: any) {
   if (!me) return
   me.updatedAt = await $.clock.now()
-  await $.store.set(keyOf(me.id), me)
+  try {
+    await $.store.set(keyOf(me.id), me)
+  } catch (err) {
+    if (!saveFailed) $.ui.log(`goal-board: could not save this session's record: ${(err as Error).message}`)
+    saveFailed = true
+  }
   $.ui.invalidate('ui.render')
 }
 
@@ -76,9 +83,10 @@ async function readAll($: any): Promise<Board[]> {
       await $.store.delete(k)
       continue
     }
-    boards.push(b)
+    if (b.tasks.length || b.goal || (me && b.id === me.id)) boards.push(b)
   }
-  return boards.sort((a, b) => b.updatedAt - a.updatedAt)
+  // oldest session first, so rows stay put as sessions update
+  return boards.sort((a, b) => a.startedAt - b.startedAt)
 }
 
 async function fresh($: any): Promise<Board> {
@@ -100,24 +108,27 @@ export const register: Register = on => {
     const stored = (await $.store.get(keyOf(id))) as Board | undefined
     // values from the store may be frozen; work on a copy
     me = stored ? (JSON.parse(JSON.stringify(stored)) as Board) : await fresh($)
+    delete me.isEnded // a session that starts again is not ended
     await countOthers($)
-    // Keep the "+N sessions" count and the open board current.
-    $.clock.every(5000, async () => {
+    // Keep the "+N sessions" count and the open board current (every 30 s: the board is a glance, not a feed).
+    $.clock.every(30_000, async () => {
       await countOthers($)
       $.ui.invalidate('ui.render')
     })
+    // /goal is Claude Code's own command; this mod only listens to it (below).
     try {
-      await $.command.register({ name: 'goal', description: "Set or clear this session's goal", argumentHint: '[text | clear]', immediate: true })
       await $.command.register({ name: 'goals', description: 'Board of every running session: goal, progress, ETA', immediate: true })
-    } catch {
-      // a name is taken
+    } catch (err) {
+      $.ui.log(`goal-board: /goals could not be registered: ${(err as Error).message}`)
     }
     return next(e)
   })
 
-  // /clear starts new work: start a new record for it
-  on('classic.SessionStart', { source: ['clear'] }, async ($, e, next) => {
-    me = await fresh($)
+  // /clear starts new work; /resume and a fork move to another session id: load that session's record, or start one
+  on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {
+    const stored = e.source === 'clear' ? undefined : ((await $.store.get(keyOf(await $.session.id()))) as Board | undefined)
+    me = stored ? (JSON.parse(JSON.stringify(stored)) as Board) : await fresh($)
+    delete me.isEnded
     await save($)
     return next(e)
   })
@@ -140,7 +151,8 @@ export const register: Register = on => {
 
   // The first prompt becomes the goal until you set one with /goal.
   on('prompt.submit', async ($, e, next) => {
-    if (me && !me.goal && e.text.trim() && !e.text.trim().startsWith('/')) {
+    const typed = !e.isMeta && !e.command && (!e.origin || ['composer', 'bridge', 'sdk'].includes(e.origin.kind))
+    if (me && typed && !me.goal && e.text.trim() && !e.text.trim().startsWith('/')) {
       me.goal = clip(e.text.split('\n')[0] ?? '', 70)
       me.isGoalAuto = true
       await save($)
@@ -149,7 +161,7 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (me && !me.isWorking) {
+    if (me && !e.agentId && !me.isWorking) {
       me.isWorking = true
       await save($)
     }
@@ -179,7 +191,7 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'TaskUpdate' }, async ($, e, next) => {
     const ran = await next(e)
-    if (!me || ran.deny !== undefined || ran.isError) return ran
+    if (!me || ran.deny !== undefined || ran.isError || (ran.result as { success?: boolean } | undefined)?.success === false) return ran
     const t = me.tasks.find(x => x.id === e.taskId)
     if (t) {
       if (e.subject) t.subject = e.subject
@@ -195,7 +207,7 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'TodoWrite' }, async ($, e, next) => {
     const ran = await next(e)
-    if (!me || ran.deny !== undefined || ran.isError) return ran
+    if (!me || e.agentId !== undefined || ran.deny !== undefined || ran.isError) return ran
     const now = await $.clock.now()
     const before = new Map(me.tasks.map(t => [t.subject, t]))
     me.tasks = e.todos.map((todo, i) => {
@@ -210,19 +222,21 @@ export const register: Register = on => {
 
   // ---------- commands ----------
 
-  on('command.run', { command: 'goal' }, async ($, e) => {
-    if (!me) return { text: 'Goal board is not ready yet.' }
+  // /goal is Claude Code's own command: it runs as usual, and the board shows the goal it set.
+  on('command.run', { command: 'goal' }, async ($, e, next) => {
+    const ran = await next(e)
     const text = (e.args ?? '').trim()
-    if (!text) return { text: me.goal ? `Goal: ${me.goal}${me.isGoalAuto ? ' (from your first prompt; /goal <text> to set it)' : ''}` : 'No goal yet. /goal <text> sets one.' }
-    if (text === 'clear') {
-      me.goal = ''
-      me.isGoalAuto = true
-    } else {
-      me.goal = clip(text, 90)
-      me.isGoalAuto = false
+    if (me && text) {
+      if (text === 'clear') {
+        me.goal = ''
+        me.isGoalAuto = true
+      } else {
+        me.goal = clip(text, 90)
+        me.isGoalAuto = false
+      }
+      await save($)
     }
-    await save($)
-    return {}
+    return ran
   })
 
   on('command.run', { command: 'goals' }, async ($) => {
@@ -231,8 +245,9 @@ export const register: Register = on => {
     // No pane on this surface (the VS Code panel, claude -p): answer in text instead.
     const now = await $.clock.now()
     const all = await readAll($)
-    if (!all.length) return { text: 'No sessions with goals or tasks right now.' }
+    if (!all.length) return { text: 'No sessions with goals or tasks right now.', isTextDisplayOnly: true }
     return {
+      isTextDisplayOnly: true,
       text: all
         .map(b => {
           const done = b.tasks.filter(t => t.status === 'completed').length
@@ -252,15 +267,26 @@ export const register: Register = on => {
     const total = me.tasks.length
     const width = Math.max(20, e.props.bodyColumns)
 
-    const parts: any[] = [Text({ bold: true, children: [`◎ ${clip(me.goal || '(no goal set)', Math.floor(width * 0.35))}`] })]
-    if (total) {
-      parts.push(Text({ color: done === total ? 'green' : 'cyan', children: [`  ${bar(done, total)} ${done}/${total}`] }))
-      const left = eta(me, now)
-      if (left) parts.push(Text({ dimColor: true, children: [` · ${left}`] }))
-      const now2 = current(me)
-      if (now2) parts.push(Text({ dimColor: true, children: [` · now: ${clip(now2, Math.floor(width * 0.25))}`] }))
-    }
-    if (others) parts.push(Text({ dimColor: true, children: [` · +${others} session${others > 1 ? 's' : ''} (/goals)`] }))
+    const goal = `◎ ${clip(me.goal || '(no goal set)', Math.floor(width * 0.35))}`
+    const segs: { text: string; color?: string; dim?: boolean }[] = []
+    const progress = total ? `  ${bar(done, total)} ${done}/${total}` : ''
+    const left = total ? eta(me, now) : ''
+    const doing = total ? current(me) : ''
+    let nowSeg = doing ? ` · now: ${clip(doing, Math.floor(width * 0.25))}` : ''
+    let etaSeg = left ? ` · ${left}` : ''
+    let othersSeg = others ? ` · +${others} session${others > 1 ? 's' : ''} (/goals)` : ''
+    const fits = () => goal.length + progress.length + etaSeg.length + nowSeg.length + othersSeg.length <= width
+    if (!fits()) othersSeg = ''
+    if (!fits()) nowSeg = ''
+    if (!fits()) etaSeg = ''
+    if (progress) segs.push({ text: progress, color: done === total ? 'green' : 'cyan' })
+    if (etaSeg) segs.push({ text: etaSeg, dim: true })
+    if (nowSeg) segs.push({ text: nowSeg, dim: true })
+    if (othersSeg) segs.push({ text: othersSeg, dim: true })
+    const parts: any[] = [
+      Text({ bold: true, wrap: 'truncate-end', children: [goal] }),
+      ...segs.map(s => Text({ wrap: 'truncate-end', ...(s.color ? { color: s.color } : {}), ...(s.dim ? { dimColor: true } : {}), children: [s.text] })),
+    ]
 
     const theirs = await next(e)
     return Box({ flexDirection: 'column', children: [Box({ flexDirection: 'row', children: parts }), ...(theirs ? [theirs] : [])] })
@@ -283,7 +309,7 @@ export const register: Register = on => {
         flexDirection: 'column',
         marginBottom: 1,
         children: [
-          Text({ bold: true, children: [`${isMe ? '▸ ' : '  '}${b.project}: ${clip(b.goal || '(no goal)', width - b.project.length - 6)}`] }),
+          Text({ bold: true, children: [`${isMe ? '▸ ' : '  '}${clip(b.project, Math.floor(width / 3))}: ${clip(b.goal || '(no goal)', Math.max(10, width - Math.min(b.project.length, Math.floor(width / 3)) - 6))}`] }),
           Box({
             flexDirection: 'row',
             children: [

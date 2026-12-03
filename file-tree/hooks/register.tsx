@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Engine, FsEntry, Register } from 'claude-code'
+import type { EngineInterface as Engine, FsEntry, Register } from 'claude-code'
 
 import type { Changed } from '../types'
 import { advance, beatCells, createPlayer, DUEL_ROWS, parseColor } from './duel'
@@ -86,14 +86,26 @@ export function sortEntries(entries: readonly FsEntry[]): FsEntry[] {
       const isDirA = a.kind === 'dir'
       const isDirB = b.kind === 'dir'
       if (isDirA !== isDirB) return isDirA ? -1 : 1
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
     })
 }
 
-async function walk($: Engine, root: string, isOpen: (path: string) => boolean): Promise<Row[]> {
+// Listings kept until something may have changed the disk (the `rev` count moves).
+let listed: { rev: number; dirs: Map<string, FsEntry[]> } = { rev: -1, dirs: new Map() }
+
+async function listing($: Engine, dir: string, atRev: number): Promise<FsEntry[]> {
+  if (listed.rev !== atRev) listed = { rev: atRev, dirs: new Map() }
+  const have = listed.dirs.get(dir)
+  if (have) return have
+  const entries = sortEntries(await $.fs.list(dir).catch(() => [] as FsEntry[]))
+  listed.dirs.set(dir, entries)
+  return entries
+}
+
+async function walk($: Engine, root: string, isOpen: (path: string) => boolean, atRev: number): Promise<Row[]> {
   const rows: Row[] = []
   const visit = async (dir: string, lead: string) => {
-    const entries = sortEntries(await $.fs.list(dir).catch(() => [] as FsEntry[]))
+    const entries = await listing($, dir, atRev)
     for (const [i, entry] of entries.entries()) {
       if (rows.length >= MAX_ROWS) return
       const isLast = i === entries.length - 1
@@ -120,7 +132,7 @@ async function goUp($: Engine, levels: number) {
 }
 
 async function toggle($: Engine) {
-  const isUp = (await $.ui.panes()).some(pane => pane.id === PANE)
+  const isUp = (await $.ui.panes()).some((pane: { id: string }) => pane.id === PANE)
   if (isUp) {
     await $.ui.close({ id: PANE })
     return false
@@ -160,12 +172,12 @@ export const register: Register = (on, options) => {
 
   // The duel fences while Claude works and meditates between turns.
   on('turn.start', async ($, e, next) => {
-    isWorking = true
+    if (!e.agentId) isWorking = true
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    isWorking = false
+    if (!e.agentId) isWorking = false
     return next(e)
   })
 
@@ -183,6 +195,8 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
     if (!WRITERS.has(e.tool)) return ran
+    // A refused or failed call changed nothing on disk; a shell call the engine judged read-only neither.
+    if (ran.deny !== undefined || ran.isError || ran.isReadOnly) return ran
 
     // Bookkeeping for the drawing only: a failure here must never fail the tool call.
     try {
@@ -203,7 +217,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-    await read($, rev)
+    const atRev = await read($, rev)
     const cwd = slashes(await $.session.cwd())
     const levels = Math.min(await read($, up), maxUp(cwd))
     const root = rootAbove(cwd, levels)
@@ -213,7 +227,7 @@ export const register: Register = (on, options) => {
     const touchedDirs = new Set<string>()
     for (const path of touched) for (const dir of chain(root.toLowerCase(), path).slice(1)) touchedDirs.add(dir)
 
-    const rows = await walk($, root, path => open.has(path.toLowerCase()))
+    const rows = await walk($, root, path => open.has(path.toLowerCase()), atRev ?? 0)
     const rootName = root.replace(/\/$/, '').split('/').pop() || root
     const here = cwd.split('/').pop() || cwd
 

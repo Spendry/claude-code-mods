@@ -1,6 +1,6 @@
 {
   "name": "cache-meter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shows above the prompt how warm the prompt cache is, what a cache miss would cost to rewrite, context fill, and the session's API-rate cost",
   "author": { "name": "Sam" },
   "userConfig": {

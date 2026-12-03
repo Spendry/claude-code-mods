@@ -290,7 +290,7 @@ export function nextClip(stance: Stance, want: Mode, random: () => number = Math
   const own = leaving.filter(clip => clip.mode === want)
   const bridge = leaving.filter(clip => clip.mode === 'bridge' && clip.toward === want)
   const pool = own.length > 0 ? own : bridge.length > 0 ? bridge : leaving
-  return pool[Math.floor(random() * pool.length) % pool.length]
+  return pool[Math.floor(random() * pool.length) % pool.length]!
 }
 
 /** Advances one tick and returns the beat to draw. Clips always finish; the mode only steers the next pick. */
@@ -304,7 +304,7 @@ export function advance(player: Player, want: Mode, random: () => number = Math.
     player.clip = nextClip(player.stance, want, random)
     player.index = 0
   }
-  player.beat = player.clip.beats[player.index++]
+  player.beat = player.clip.beats[player.index++]!
   if (player.index >= player.clip.beats.length) player.stance = player.clip.to
   return player.beat
 }
@@ -318,7 +318,7 @@ function mirror(rows: string[]): string[] {
 /** '#0f0f0f' to 0x0f0f0f; anything else is the terminal's own background. */
 export function parseColor(hex: string | undefined): number {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex?.trim() ?? '')
-  return m ? parseInt(m[1], 16) : DEFAULT
+  return m ? parseInt(m[1]!, 16) : DEFAULT
 }
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
@@ -326,11 +326,11 @@ const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 function base64(bytes: Uint8Array): string {
   let out = ''
   for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i]
-    const b = i + 1 < bytes.length ? bytes[i + 1] : 0
-    const c = i + 2 < bytes.length ? bytes[i + 2] : 0
+    const a = bytes[i]!
+    const b = i + 1 < bytes.length ? bytes[i + 1]! : 0
+    const c = i + 2 < bytes.length ? bytes[i + 2]! : 0
     const n = (a << 16) | (b << 8) | c
-    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63]
+    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]!
     out += i + 1 < bytes.length ? B64[(n >> 6) & 63] : '='
     out += i + 2 < bytes.length ? B64[n & 63] : '='
   }
@@ -401,8 +401,8 @@ export function beatCells(beat: Beat, columns: number, background = DEFAULT): st
 
   const words = new Uint32Array(width * DUEL_ROWS * 3)
   for (let i = 0; i < width * DUEL_ROWS; i++) {
-    words[i * 3] = glyph[i]
-    words[i * 3 + 1] = color[i]
+    words[i * 3] = glyph[i]!
+    words[i * 3 + 1] = color[i]!
     words[i * 3 + 2] = background
   }
   return base64(new Uint8Array(words.buffer))

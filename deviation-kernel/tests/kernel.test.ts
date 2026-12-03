@@ -30,7 +30,7 @@ function disk(on: On, files: Record<string, string> = {}) {
     return { value: f === undefined ? KERNEL : files[f]! }
   })
   on('session.cwd', async () => ({ value: '/p' }))
-  on('command.register', async () => ({ value: undefined }))
+  on('command.register', async ($, e) => ({ value: { command: e.name } }))
   on('prompt.compose', async () => ({ sections: [{ id: 'intro', text: 'base', scope: 'shared' }] }))
   on('tool.call', async () => ({ result: 'written' }))
 }
@@ -103,7 +103,7 @@ function exemptDisk(on: On) {
   on('fs.stat', async () => ({ value: { kind: 'file', size: EXEMPT_KERNEL.length, mtimeMs: 1, isLink: false } }))
   on('fs.read', async () => ({ value: EXEMPT_KERNEL }))
   on('session.cwd', async () => ({ value: '/p' }))
-  on('command.register', async () => ({ value: undefined }))
+  on('command.register', async ($, e) => ({ value: { command: e.name } }))
   on('prompt.compose', async () => ({ sections: [{ id: 'intro', text: 'base', scope: 'shared' }] }))
   on('tool.call', async () => ({ result: 'written' }))
 }
@@ -149,7 +149,7 @@ function bare(on: On, pick: string, { cwd = '/p', store = {} as Record<string, u
   on('fs.read', async () => ({ value: seen.kernel }))
   on('session.cwd', async () => ({ value: cwd }))
   on('env.get', async ($, e) => ({ value: e.name === 'HOME' ? '/home/sam' : undefined }))
-  on('command.register', async () => ({ value: undefined }))
+  on('command.register', async ($, e) => ({ value: { command: e.name } }))
   on('ui.toast', async () => ({ value: undefined }))
   on('prompt.compose', async () => ({ sections: [{ id: 'intro', text: 'base', scope: 'shared' }] }))
   on('prompt.submit', async ($, e) => {
@@ -225,4 +225,47 @@ test('a kernel written where there was none goes into the system prompt', async 
   await $.tool.call({ tool: 'Write', file_path: '/p/KERNEL.md', content: KERNEL })
   const composed = await $.prompt.compose(COMPOSE)
   expect(composed.sections.find(s => s.id === 'deviation-kernel:kernel')?.text).toContain('R1: a single global clock')
+})
+
+test('a kernel written mid-conversation reaches Claude with the next prompt, once', async ($, on) => {
+  const seen = bare(on, 'Yes, now')
+  await $.prompt.submit({ text: 'tidy the parser', ...TYPED })
+  await $.tool.call({ tool: 'Write', file_path: '/p/KERNEL.md', content: KERNEL })
+  await $.prompt.submit({ text: 'carry on', ...TYPED })
+  await $.prompt.submit({ text: 'and the lexer', ...TYPED })
+  expect((seen.entered[1] ?? []).join('\n')).toContain('The kernel changed during this conversation')
+  expect((seen.entered[1] ?? []).join('\n')).toContain('R1: a single global clock')
+  expect((seen.entered[2] ?? []).join('\n')).not.toContain('The kernel changed')
+})
+
+test('a literal tell catches code spellings: snake_case, CamelCase and a plural', { options: { mode: 'block', semanticCheck: false } }, async ($, on) => {
+  disk(on)
+  await $.prompt.compose(COMPOSE)
+  for (const content of ['wire global_clock;', 'class GlobalClock {}', 'const globalClocks = []']) {
+    const r = JSON.stringify(await $.tool.call({ tool: 'Write', file_path: '/p/core.ts', content }))
+    expect(r).toContain('Deviation kernel R1')
+  }
+})
+
+test('a rejecting comment already in the file does not hide a new use', { options: { mode: 'block', semanticCheck: false } }, async ($, on) => {
+  disk(on, { '/p/core.v': '// R1: no global clock here\nmodule top;\nendmodule' })
+  await $.prompt.compose(COMPOSE)
+  const r = JSON.stringify(await $.tool.call({ tool: 'Write', file_path: '/p/core.v', content: '// R1: no global clock here\nmodule top; // driven from the global clock\nendmodule' }))
+  expect(r).toContain('Deviation kernel R1')
+})
+
+test('/kernel add keeps CRLF line endings and lands under Refuses', async ($, on) => {
+  mock.store(on)
+  mock.clock(on)
+  let file = KERNEL.replace('- R2: fixed instruction width | tells: fixed-width\n', '- R2: fixed instruction width | tells: fixed-width\n\n').replaceAll('\n', '\r\n')
+  on('fs.exists', async ($, e) => ({ value: e.path.replaceAll('\\', '/').endsWith('/KERNEL.md') && !e.path.replaceAll('\\', '/').endsWith('/.claude/KERNEL.md') }))
+  on('fs.stat', async () => ({ value: { kind: 'file', size: file.length, mtimeMs: file.length, isLink: false } }))
+  on('fs.read', async () => ({ value: file }))
+  on('fs.write', async ($, e) => { file = e.text; return { value: undefined } })
+  on('session.cwd', async () => ({ value: '/p' }))
+  on('command.register', async ($, e) => ({ value: { command: e.name } }))
+  const r = await $.command.run({ command: 'kernel', args: 'add a shared register file | tells: register file', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
+  expect(r.text).toContain('Added R3')
+  expect(file).toContain('- R2: fixed instruction width | tells: fixed-width\r\n- R3: a shared register file | tells: register file\r\n')
+  expect(file.replaceAll('\r\n', '')).not.toContain('\n')
 })

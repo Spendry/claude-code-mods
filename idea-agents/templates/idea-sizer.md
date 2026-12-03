@@ -35,3 +35,4 @@ Your lazy helper is `trogg-poke`. It reads your output file and writes `3-sizing
 
 ## Output
 Write `3-sizing.md` in the run folder you are given, with a table first (idea, attacks, ceiling, likely, kill test, verdict), then the details. Return the path and the "try next" list.
+No frontmatter in your output file: a .md file with a name: line under .claude/agents/ is read as an agent.

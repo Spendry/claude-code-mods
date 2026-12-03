@@ -117,12 +117,25 @@ function isExempt(path: string, cwd: string): boolean {
   return parsed.exempt.some(g => globPattern(g).test(rel))
 }
 
+/** Splits code identifiers into words: camelCase and snake_case read as separate words. */
+function words(s: string): string {
+  return s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').replace(/[_-]+/g, ' ')
+}
+
+/** How often a tell occurs; a literal tell is counted in words(text). */
+function count(p: { re: RegExp; isLiteral: boolean }, s: string): number {
+  if (!s) return 0
+  const text = p.isLiteral ? words(s) : s
+  return (text.match(new RegExp(p.re.source, p.re.flags.replace(/[gy]/g, '') + 'g')) ?? []).length
+}
+
 function tellPattern(tell: string): RegExp | null {
   try {
     const slash = tell.lastIndexOf('/')
     if (tell.startsWith('/') && slash > 0) return new RegExp(tell.slice(1, slash), tell.slice(slash + 1) || 'i')
-    const escaped = tell.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    return new RegExp(`\\b${escaped}\\b`, 'i')
+    // checked against words(text), so issue_scheduler, issue-scheduler and IssueScheduler read as "issue scheduler"
+    const parts = words(tell).trim().split(/\s+/).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    return new RegExp(`\\b${parts.join('[\\s_-]+')}(?:e?s)?\\b`, 'i')
   } catch {
     return null
   }
@@ -159,10 +172,12 @@ function explain(refusal: Refusal, tell: string, text: string, re: RegExp): stri
 let kernelPath = ''
 let mtime = -1
 let parsed: Parsed = { project: 'project', refusals: [], keeps: [], exempt: [] }
-let patterns: { refusal: Refusal; tell: string; re: RegExp }[] = []
+let patterns: { refusal: Refusal; tell: string; re: RegExp; isLiteral: boolean }[] = []
 let section = ''
 let modeOverride: Mode | undefined
 let loaded = false
+// the kernel text this conversation has been given, in its system prompt or since
+let sentSection = ''
 // Trips are logged per project folder, so two kernels with the same title keep separate logs.
 let logKey = 'log:'
 
@@ -229,7 +244,7 @@ async function loadKernel($: any, force = false): Promise<boolean> {
   for (const refusal of parsed.refusals) {
     for (const tell of refusal.tells) {
       const re = tellPattern(tell)
-      if (re) patterns.push({ refusal, tell, re })
+      if (re) patterns.push({ refusal, tell, re, isLiteral: !(tell.startsWith('/') && tell.lastIndexOf('/') > 0) })
     }
   }
   section = parsed.refusals.length ? renderSection(parsed) : ''
@@ -348,6 +363,7 @@ export const register: Register = (on, options) => {
     if (!loaded) await loadKernel($, true)
     const composed = await next(e)
     if (!section) return composed
+    sentSection = section
     return { sections: [...composed.sections, { id: 'deviation-kernel:kernel', text: section, scope: 'session' as const }] }
   })
 
@@ -358,8 +374,15 @@ export const register: Register = (on, options) => {
       const note = await kernelOffer($, e)
       return next(note ? { ...e, context: [...(e.context ?? []), note] } : e)
     }
+    // A thread keeps the system prompt it started with, so a kernel written or changed since then
+    // reaches Claude here, once per change.
+    const changed: string[] = []
+    if (section && section !== sentSection) {
+      changed.push(`[deviation-kernel] The kernel changed during this conversation. It now reads:\n${section}`)
+      sentSection = section
+    }
     const flags = await read($, pending)
-    if (!flags.length) return next(e)
+    if (!flags.length) return changed.length ? next({ ...e, context: [...(e.context ?? []), ...changed] }) : next(e)
 
     const lines = flags.map(f => {
       const r = parsed.refusals.find(x => x.id === f.id)
@@ -368,7 +391,7 @@ export const register: Register = (on, options) => {
     await update($, pending, () => [])
 
     const note = `[deviation-kernel] A check of the work since your last answer found places that may re-impose refused assumptions:\n${lines.join('\n')}\nDeal with these before building further on that work. If a flag is wrong, say so in one line and continue.`
-    return next({ ...e, context: [...(e.context ?? []), note] })
+    return next({ ...e, context: [...(e.context ?? []), ...changed, note] })
   }).catch(($, e, next) => next(e)) // a failed check or offer never holds up the prompt
 
   // ---------- edits: the step where the conventional filler actually lands ----------
@@ -376,7 +399,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
     if (!loaded) await loadKernel($, true)
 
-    // Checked before the tells, so a kernel written where there was none takes hold from the next request.
+    // Checked before the tells: the edit check uses a new kernel at once, and Claude gets it with the next prompt.
     const path = e.tool === 'NotebookEdit' ? e.notebook_path : e.file_path
     if (/(^|[\\/])KERNEL\.md$/i.test(path)) {
       const ran = await next(e)
@@ -403,12 +426,13 @@ export const register: Register = (on, options) => {
       added = e.new_source
     }
 
-    // Only tells this edit introduces; one already in the replaced text is not new drift.
-    const hit = patterns.find(p => p.re.test(added) && !(before && p.re.test(before)))
+    // Only tells this edit adds: more of them than the replaced text held. A rejecting comment already
+    // in the file does not hide a new use.
+    const hit = patterns.find(p => count(p, added) > count(p, before))
     if (!hit) return next(e)
 
     const file = path.split(/[\\/]/).pop() ?? path
-    const why = explain(hit.refusal, hit.tell, added, hit.re)
+    const why = explain(hit.refusal, hit.tell, hit.isLiteral && !hit.re.test(added) ? words(added) : added, hit.re)
     const flag: Flag = { id: hit.refusal.id, term: hit.tell, where: file, why, at: await $.clock.now() }
     const deny = {
       deny: `Deviation kernel ${hit.refusal.id}, in ${file}. ${why} Rework this part against the refusal. If this use genuinely does not touch the refusal, say why in one line and ask the user before trying again.`,
@@ -497,7 +521,7 @@ export const register: Register = (on, options) => {
       if (await loadKernel($)) return { text: `A kernel already exists at ${kernelPath}.` }
       await $.fs.write('KERNEL.md', TEMPLATE)
       await loadKernel($, true)
-      return { text: 'Wrote KERNEL.md from the template. Fill in the refusals; the mod picks it up on your next prompt.' }
+      return { text: 'Wrote KERNEL.md from the template. Fill in the refusals. The edit check uses them at once; Claude gets them with your next prompt.' }
     }
 
     if (sub === 'add') {
@@ -507,12 +531,26 @@ export const register: Register = (on, options) => {
       const n = parsed.refusals.reduce((max, r) => Math.max(max, Number(r.id.slice(1)) || 0), 0) + 1
       const text = await $.fs.read(kernelPath)
       const line = `- R${n}: ${arg}`
-      const updated = /## Refuses\s*\n/i.test(text)
-        ? text.replace(/(## Refuses[^\n]*\n(?:[ \t]*[-*][^\n]*\n|[ \t]*\n)*?)(\n?## |\s*$)/i, (_m, body, tail) => `${body.replace(/\n*$/, '\n')}${line}\n${tail.startsWith('\n') || tail.trim() === '' ? tail : '\n' + tail}`)
-        : `${text.replace(/\n*$/, '\n')}\n## Refuses\n${line}\n`
+      const eol = text.includes('\r\n') ? '\r\n' : '\n'
+      const lines = text.split(/\r?\n/)
+      const head = lines.findIndex(l => /^##\s+Refuses\b/i.test(l))
+      if (head < 0) {
+        while (lines.length && lines[lines.length - 1] === '') lines.pop()
+        lines.push('', '## Refuses', line, '')
+      } else {
+        let end = head + 1
+        while (end < lines.length && !/^#/.test(lines[end]!)) end++
+        // after the section's last list line, or right under the heading
+        let at = head + 1
+        for (let i = head + 1; i < end; i++) if (/^\s*[-*]\s/.test(lines[i]!) || (/^\s+\S/.test(lines[i]!) && i === at)) at = i + 1
+        lines.splice(at, 0, line)
+      }
+      const updated = lines.join(eol)
+      if (updated === text) return { text: `Could not find where to add it in ${kernelPath}. Add this line under ## Refuses: ${line}` }
       await $.fs.write(kernelPath, updated)
       await loadKernel($, true)
-      return { text: `Added R${n} to ${kernelPath}. Claude reads it from the next request.` }
+      if (!parsed.refusals.some(r => r.id === `R${n}`)) return { text: `Wrote R${n} to ${kernelPath}, but it did not parse as a refusal. Check the line: ${line}` }
+      return { text: `Added R${n} to ${kernelPath}. The edit check uses it at once; Claude gets it with your next prompt.` }
     }
 
     if (sub === 'mode') {

@@ -1,6 +1,6 @@
 {
   "name": "deviation-kernel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Holds a project's refused assumptions in Claude's system prompt, flags edits and answers that re-impose them, and pauses on the step where it happens",
   "author": { "name": "Sam" },
   "types": "./types/index.d.ts",

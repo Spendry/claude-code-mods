@@ -5,7 +5,8 @@ test('tasks drive progress and the board', async ($, on) => {
   const clock = mock.clock(on)
   on('session.id', async () => ({ value: 's1' }))
   on('session.cwd', async () => ({ value: '/home/me/relay' }))
-  on('command.register', async () => ({ value: undefined }))
+  const registered: string[] = []
+  on('command.register', async ($, e) => { registered.push(e.name); return { value: { command: e.name } } })
   on('ui.render', async ($, e) => $.ui.resolve(e).Box({ children: [] }) as any)
   on('ui.open', async () => ({ value: { isPlaced: false, reason: 'no pane here' } }))
   on('prompt.submit', async ($, e) => ({ text: e.text }) as any)
@@ -40,7 +41,8 @@ test('a finished session stays on the board after it ends; an unfinished one dro
   let id = 'done-session'
   on('session.id', async () => ({ value: id }))
   on('session.cwd', async () => ({ value: '/home/me/relay' }))
-  on('command.register', async () => ({ value: undefined }))
+  const registered: string[] = []
+  on('command.register', async ($, e) => { registered.push(e.name); return { value: { command: e.name } } })
   on('ui.open', async () => ({ value: { isPlaced: false, reason: 'no pane here' } }))
   on('prompt.submit', async ($, e) => ({ text: e.text }) as any)
   on('session.start', async () => ({ cwd: '/home/me/relay' }))
@@ -63,4 +65,46 @@ test('a finished session stays on the board after it ends; an unfinished one dro
   expect(board).toContain('Ship the handshake')
   expect(board).toContain('ended')
   expect(board).not.toContain('Half-finished work')
+})
+
+test("/goal stays Claude Code's own command; the board shows the goal it set", async ($, on) => {
+  mock.store(on)
+  mock.clock(on)
+  const registered: string[] = []
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.cwd', async () => ({ value: '/home/me/relay' }))
+  on('command.register', async ($, e) => { registered.push(e.name); return { value: { command: e.name } } })
+  on('ui.open', async () => ({ value: { isPlaced: false, reason: 'no pane here' } }))
+  on('session.start', async () => ({ cwd: '/home/me/relay' }))
+  // what Claude Code's own /goal answers
+  on('command.run', { command: 'goal' }, async () => ({ text: 'Goal set.' }))
+
+  await $.session.start({ cwd: '/home/me/relay' } as any)
+  expect(registered).toEqual(['goals'])
+  const r = await $.command.run({ command: 'goal', args: 'all auth tests pass' } as any)
+  expect(r.text).toBe('Goal set.')
+  const board = await $.command.run({ command: 'goals', args: '' } as any)
+  expect(board.text).toContain('relay: all auth tests pass')
+  expect(board.isTextDisplayOnly).toBe(true)
+})
+
+test("only a prompt the person typed becomes the goal, and a subagent's list stays its own", async ($, on) => {
+  mock.store(on)
+  mock.clock(on)
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.cwd', async () => ({ value: '/home/me/relay' }))
+  on('command.register', async ($, e) => ({ value: { command: e.name } }))
+  on('ui.open', async () => ({ value: { isPlaced: false, reason: 'no pane here' } }))
+  on('prompt.submit', async ($, e) => ({ text: e.text }) as any)
+  on('session.start', async () => ({ cwd: '/home/me/relay' }))
+  on('tool.call', async () => ({ result: {} }) as any)
+
+  await $.session.start({ cwd: '/home/me/relay' } as any)
+  await $.prompt.submit({ text: '<task-notification> agent finished', isMeta: true } as any)
+  await $.prompt.submit({ text: 'Fix the login redirect' } as any)
+  await $.tool.call({ tool: 'TodoWrite', agentId: 'sub1', todos: [{ content: 'subagent step', status: 'pending', activeForm: 'x' }] } as any)
+  const board = await $.command.run({ command: 'goals', args: '' } as any)
+  expect(board.text).toContain('relay: Fix the login redirect')
+  expect(board.text).not.toContain('task-notification')
+  expect(board.text).toContain('0/0')
 })

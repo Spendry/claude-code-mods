@@ -3,10 +3,13 @@ import type { On } from 'claude-code'
 
 const COMPOSE = { model: 'opus', promptModel: 'opus', surfaces: ['terminal'] as const, tools: ['Agent'], outputStyle: null, traits: [] }
 const TYPED = { wait: false, origin: { kind: 'composer' as const } }
+// what the engine stamps on a typed /command
+const RUN = { origin: { kind: 'composer' as const }, presentation: { isFullscreen: false, columns: 100 } }
+const ideas = (args: string) => ({ command: 'ideas', args, ...RUN })
 const SIX = ['premise-breaker', 'field-crosser', 'idea-sizer', 'trogg-skip', 'trogg-borrow', 'trogg-poke']
 
 // A project on an in-memory disk. `picks` answers the asks in order.
-function project(on: On, { files = {} as Record<string, string>, picks = [] as string[], cwd = '/p', store = {} as Record<string, unknown> } = {}) {
+function project(on: On, { files = {} as Record<string, string>, picks = [] as string[], cwd = '/p', store = {} as Record<string, unknown>, readOnly = false } = {}) {
   mock.store(on, store)
   mock.clock(on)
   const slash = (p: string) => p.replaceAll('\\', '/')
@@ -24,6 +27,7 @@ function project(on: On, { files = {} as Record<string, string>, picks = [] as s
     return { value: disk[rel(p)]! }
   })
   on('fs.write', async ($, e) => {
+    if (readOnly) throw new Error('EACCES: read-only')
     disk[rel(e.path)] = e.text
     return { value: undefined }
   })
@@ -32,12 +36,12 @@ function project(on: On, { files = {} as Record<string, string>, picks = [] as s
     const names = new Set<string>()
     for (const k of Object.keys(disk)) if (k.startsWith(dir + '/')) names.add(k.slice(dir.length + 1).split('/')[0]!)
     if (!names.size) throw new Error('ENOENT')
-    return { value: [...names].map(name => ({ name, kind: (Object.keys(disk).some(k => k.startsWith(`${dir}/${name}/`)) ? 'directory' : 'file') as 'directory' | 'file', size: 0, mtimeMs: 0, isLink: false })) }
+    return { value: [...names].map(name => ({ name, kind: (Object.keys(disk).some(k => k.startsWith(`${dir}/${name}/`)) ? 'dir' : 'file') as 'dir' | 'file', size: 0, mtimeMs: 0, isLink: false })) }
   })
   on('session.cwd', async () => ({ value: cwd }))
   on('session.root', async () => ({ value: cwd }))
   on('env.get', async ($, e) => ({ value: e.name === 'HOME' ? '/home/sam' : undefined }))
-  on('command.register', async () => ({ value: undefined }))
+  on('command.register', async ($, e) => ({ value: { command: e.name } }))
   on('ui.toast', async () => ({ value: undefined }))
   on('prompt.compose', async () => ({ sections: [{ id: 'intro', text: 'base', scope: 'shared' }] }))
   on('prompt.submit', async ($, e) => {
@@ -98,8 +102,8 @@ test('a project that has all six is not asked, and gets the guide', async ($, on
   expect(seen.asked.length).toBe(0)
   const composed = await $.prompt.compose(COMPOSE)
   const guide = composed.sections.find(s => s.id === 'idea-agents:guide')
-  expect(guide?.text).toContain('Subagents can\'t start subagents')
-  expect(guide?.text).toContain('A gate\'s bar never moves')
+  expect(guide?.text).toContain('the main session runs every trogg')
+  expect(guide?.text).toContain('a gate\'s bar never moves')
 })
 
 test('the guide stays out where the agents are not installed', async ($, on) => {
@@ -110,8 +114,8 @@ test('the guide stays out where the agents are not installed', async ($, on) => 
 
 test('/ideas new numbers runs within a day and writes the run card and data note', async ($, on) => {
   const seen = project(on, { files: allSix() })
-  await $.command.run({ command: 'ideas', args: 'new Batch 8 gap' })
-  const r = await $.command.run({ command: 'ideas', args: 'new attention cost' })
+  await $.command.run(ideas('new Batch 8 gap'))
+  const r = await $.command.run(ideas('new attention cost'))
   // the date comes from the (mocked) clock, so find the folders by shape
   const card = Object.keys(seen.disk).find(k => /^ideas\/\d{4}-\d\d-\d\d-01-batch-8-gap\/README\.md$/.test(k))
   const data = Object.keys(seen.disk).find(k => /^ideas\/\d{4}-\d\d-\d\d-02-attention-cost\/0-data\.md$/.test(k))
@@ -122,14 +126,14 @@ test('/ideas new numbers runs within a day and writes the run card and data note
 
 test('a project that keeps research apart gets its runs in research/ideas/', async ($, on) => {
   const seen = project(on, { files: { ...allSix(), 'research/results/g0.json': '{}' } })
-  await $.command.run({ command: 'ideas', args: 'new kv cost' })
+  await $.command.run(ideas('new kv cost'))
   expect(Object.keys(seen.disk).some(k => /^research\/ideas\/\d{4}-\d\d-\d\d-01-kv-cost\/README\.md$/.test(k))).toBe(true)
   expect(Object.keys(seen.disk).some(k => k.startsWith('ideas/'))).toBe(false)
 })
 
 test('a project with .claude/agents/ideas/ gets its runs there, ahead of research/ideas/', async ($, on) => {
   const seen = project(on, { files: { ...allSix(), '.claude/agents/ideas/README.md': '# Ideas', 'research/results/g0.json': '{}' } })
-  await $.command.run({ command: 'ideas', args: 'new handoff 02' })
+  await $.command.run(ideas('new handoff 02'))
   expect(Object.keys(seen.disk).some(k => /^\.claude\/agents\/ideas\/\d{4}-\d\d-\d\d-01-handoff-02\/0-data\.md$/.test(k))).toBe(true)
   expect(Object.keys(seen.disk).some(k => k.startsWith('research/ideas/') || k.startsWith('ideas/'))).toBe(false)
 })
@@ -138,4 +142,41 @@ test('a slash command runs without the offer', async ($, on) => {
   const seen = project(on, { picks: ['Install them'] })
   await $.prompt.submit({ text: '/ideas', command: { name: 'ideas', args: '' }, ...TYPED })
   expect(seen.asked.length).toBe(0)
+})
+
+test('the same topic twice in a day makes two folders and keeps the first data note', async ($, on) => {
+  const seen = project(on, { files: allSix() })
+  await $.command.run(ideas('new kv cost'))
+  const first = Object.keys(seen.disk).find(k => /^ideas\/\d{4}-\d\d-\d\d-01-kv-cost\/0-data\.md$/.test(k))!
+  seen.disk[first] = 'filled in'
+  await $.command.run(ideas('new kv cost'))
+  expect(seen.disk[first]).toBe('filled in')
+  expect(Object.keys(seen.disk).some(k => /^ideas\/\d{4}-\d\d-\d\d-02-kv-cost\/README\.md$/.test(k))).toBe(true)
+})
+
+test('bare /ideas lists the runs', async ($, on) => {
+  project(on, { files: { ...allSix(), 'ideas/2026-11-03-05-g6d-program/README.md': '# Run', 'ideas/README.md': '# Ideas' } })
+  const r = await $.command.run(ideas(''))
+  expect(r.text).toContain('1 run(s)')
+  expect(r.text).toContain('2026-11-03-05-g6d-program')
+})
+
+test('/ideas new adds the run to the ideas README table', async ($, on) => {
+  const seen = project(on, { files: { ...allSix(), 'ideas/README.md': '# Ideas\n\n## Runs\n| Run | Question | Outcome |\n|---|---|---|\n\n## Inside\n' } })
+  await $.command.run(ideas('new kv cost'))
+  expect(seen.disk['ideas/README.md']).toMatch(/\|---\|---\|---\|\n\| \[\d{4}-\d\d-\d\d-01-kv-cost\]\(\d{4}-\d\d-\d\d-01-kv-cost\/README\.md\) \| kv cost \| \(open\) \|\n\n## Inside/)
+})
+
+test('/ideas tailor leaves the note for the next turn, which has tools, instead of a tool-less fork', async ($, on) => {
+  project(on, { files: allSix() })
+  await $.prompt.submit({ text: 'hello', ...TYPED }) // the module learns the agents are here
+  const r = await $.command.run(ideas('tailor'))
+  expect(r.text).toContain('one at a time')
+  expect((r.context ?? []).join('\n')).toContain('tailor the six exploration agents')
+})
+
+test('a failed install says why instead of failing silently', async ($, on) => {
+  project(on, { readOnly: true })
+  const r = await $.command.run(ideas('install'))
+  expect(r.text).toContain('Could not write into .claude/agents/')
 })

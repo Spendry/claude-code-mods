@@ -1,6 +1,6 @@
 {
   "name": "file-tree",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A file tree of the working directory in a pane beside the transcript, with folders you open and close and the files Claude just changed marked",
   "author": {
     "name": "Sam"

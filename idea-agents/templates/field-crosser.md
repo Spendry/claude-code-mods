@@ -32,4 +32,5 @@ Your lazy helper is `trogg-borrow`. It reads your output file and writes `2-fiel
 - In your output, add one line: **Trogg:** what you took from it, or why you did not.
 
 ## Output
-Write `2-fields.md` in the run folder you are given (`ideas/<date>-<nn>-<topic>/`). Return its path plus the top 2 in 3 lines.
+Write `2-fields.md` in the run folder you are given. Return its path plus the top 2 in 3 lines.
+No frontmatter in your output file: a .md file with a name: line under .claude/agents/ is read as an agent.

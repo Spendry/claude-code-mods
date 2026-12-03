@@ -18,7 +18,7 @@ Where the exploration agents write. Nothing here is built or decided. **One fold
 | `4-result.md` | main session: what the tests showed |
 
 ## One round
-1. `/ideas new <topic>` makes `ideas/<date>-<nn>-<topic>/` with a run card and a `0-data.md` to fill.
+1. `/ideas new <topic>` makes `<date>-<nn>-<topic>/` in this folder, with a run card and a `0-data.md` to fill, and adds the run to the table above.
 2. premise-breaker and field-crosser, then each one's trogg, then both revise.
 3. idea-sizer on both, then trogg-poke.
 4. Run the kill tests the person picks, write `4-result.md`, finish the run card.

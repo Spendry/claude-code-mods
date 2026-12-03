@@ -122,7 +122,7 @@ test('every clip ends on its stance frame and starts next to its from-stance', (
   for (const clip of CLIPS) {
     expect(clip.beats[clip.beats.length - 1]).toEqual(STANCE[clip.to])
     // No jump in: the first beat stands within one column of where the from-stance stood.
-    expect(Math.abs(clip.beats[0].gap - STANCE[clip.from].gap)).toBeLessThanOrEqual(1)
+    expect(Math.abs(clip.beats[0]!.gap - STANCE[clip.from].gap)).toBeLessThanOrEqual(1)
   }
   // Every stance can go on in either mode.
   for (const stance of Object.keys(STANCE) as (keyof typeof STANCE)[])

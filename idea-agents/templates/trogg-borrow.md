@@ -28,3 +28,4 @@ Think like this:
 
 ## Write
 `2-fields-lazy-borrow.md`, in the same run folder as the input. Return its path.
+No frontmatter in your output file: a .md file with a name: line under .claude/agents/ is read as an agent.
