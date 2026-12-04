@@ -2,5 +2,5 @@
   "name": "goal-board",
   "version": "0.2.0",
   "description": "Each session's goal, task progress and ETA above the prompt, and a /goals board of every running session on this machine",
-  "author": { "name": "Sam" }
+  "author": { "name": "S. Pendry" }
 }

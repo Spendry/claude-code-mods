@@ -1,7 +1,7 @@
 {
   "name": "claude-code-mods",
   "owner": {
-    "name": "Spendry"
+    "name": "S. Pendry"
   },
   "description": "Mods that change how Claude Code works and what it shows: hooks on prompts and tool calls, bands above the prompt, panes, slash commands",
   "plugins": [
